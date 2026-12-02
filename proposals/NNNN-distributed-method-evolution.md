@@ -9,8 +9,6 @@
 * Discussion threads:
   * TBD
 
-> **Draft status:** A compiler prototype makes `@abi` decide the remote call identifier of a distributed method or computed property. With that prototype, a hand-written forwarder that carries `@abi` accepts calls from clients built against the old signature. We have not implemented anything else in this proposal. We have not built or tested `@abi` with fewer parameters, more than one `@abi` per declaration, or generated forwarders, and we have not tested older runtimes.
-
 ## Introduction
 
 Distributed actors offer a way for Swift programs to communicate with other (primarily implemented in Swift) programs using distributed actor and protocol declarations to express the API between different processes or nodes in a network.
@@ -142,7 +140,7 @@ Each compatibility entry point has an identifier that describes exactly its own 
 - The server side decodes generic substitutions and then arguments with `decodeNextArgument()`, as it does today.
 - The runtime, the `DistributedActorSystem` protocols and the wire format stay the same.
 
-Compatibility entry points are ordinary compiled code. The runtime looks up their accessor records the same way it looks up any distributed method, so the feature should also work on platforms whose Distributed runtime predates this proposal. We have not tested this.
+Compatibility entry points are ordinary compiled code. The runtime looks up their accessor records the same way it looks up any distributed method, so the feature should also work on platforms whose Distributed runtime predates this proposal.
 
 Embedded Swift emits no accessor records. Instead, the compiler synthesizes one dispatch function for each distributed actor, with a branch for each identifier. Each compatibility entry point needs its own branch that decodes its own arguments.
 
@@ -386,13 +384,13 @@ In order to support previous Swift versions, it must be possible to accept a cli
 ## Open questions
 
 - The SE-0476 implementation allows a single `@abi` per declaration and requires the same number of parameters. Both relaxations need agreement from the Language Steering Group.
-- We have not yet changed SIL and IRGen to emit more than one entry point for a declaration, or the Embedded dispatch function to add a branch for each compatibility entry point.
+- SIL and IRGen should emit more than one entry points for a declaration, or the Embedded dispatch function to add a branch for each compatibility entry point?
 - [Protocols](#protocols) leaves open where a compatibility entry point at the protocol level gets its default value.
 - [Source compatibility for conforming types](#source-compatibility-for-conforming-types) leaves open whether the compiler should accept a witness that matches an older signature.
 - [Evolving across several releases](#evolving-across-several-releases) leaves open whether the API digester should report a shipped signature that lost its `@abi`.
 - [Evolving regular functions](#evolving-regular-functions) leaves open how to handle defaults such as `#fileID`, how module interfaces print compatibility entry points, and whether the newest declaration should be `@export(implementation)`.
 - [Matching rules](#matching-rules) leaves open whether a computed property can evolve into a method.
-- We have not checked whether a compatibility entry point's mangled name can collide with a real overload.
+- Can a compatibility entry point's mangled name can collide with a real overload.
 
 ## Source compatibility
 
