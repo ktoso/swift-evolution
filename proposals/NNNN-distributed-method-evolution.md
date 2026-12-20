@@ -1,689 +1,707 @@
 # Distributed Method Evolution
 
 * Proposal: [SE-NNNN](NNNN-distributed-method-evolution.md)
-* Author: [Konrad 'ktoso' Malawski](https://github.com/ktoso), [Pavel Yaskevich](https://github.com/xedin)
+* Authors: [Konrad 'ktoso' Malawski](https://github.com/ktoso), [Pavel Yaskevich](https://github.com/xedin)
 * Review Manager: TBD
-* Status:  **Implementation in progress**
-* Implementation: TODO
-* Review: TODO
-* Discussion threads:
-  * TBD
+* Status: **Implementation in progress**
+* Implementation: Prototype branches behind experimental features `ABICompatibilityEntryPoints` and `DistributedKindlessTargetMangling` (PR link TBD)
+* Review: TBD
+
+> **Draft status:** Compiler prototypes implement the core of this proposal behind experimental features `ABICompatibilityEntryPoints` and `DistributedKindlessTargetMangling`. The prototypes cover `@abi` controlling remote call identifiers on distributed methods and computed properties, multiple `@abi` attributes on one declaration, compatibility entry points for functions, methods, resilient actor methods, distributed methods, and distributed protocol requirements, Embedded Swift dispatch, module interfaces, and kind-erased parameter mangling with the `TypeDecoder.h` runtime update.
+>
+> Several behaviors specified in this document differ from the current prototypes:
+>
+> - The prototype matches compatibility `@abi` parameters greedily by argument label without type-aware backtracking for omitted defaulted parameters.
+> - The prototype does not yet emit forwarding default-argument generators for matched defaulted parameters on regular resilient functions.
+> - For protocol requirement `@abi` attributes, the prototype passes `nil` on the `$Protocol` stub path, whereas on the concrete actor path it uses the witness's default expression when present.
+> - The `DistributedKindlessTargetMangling` prototype enables server dual-registration and client erased emission together, without a separate client opt-in flag or a flag to omit kinded records.
+>
+> Prototype tests cover macOS arm64 tests for these areas and resilient binary-compatibility runs. Other platforms, older shipping runtimes, `@objc` methods, and the full Swift test suite remain untested.
 
 ## Introduction
 
-Distributed actors offer a way for Swift programs to communicate with other (primarily implemented in Swift) programs using distributed actor and protocol declarations to express the API between different processes or nodes in a network.
+Distributed actors express network APIs as ordinary Swift methods and protocols. The runtime identifies each remote call by Swift's mangled name for that method's distributed thunk. That identifier encodes every parameter label, every parameter type, and the kind of every nominal type in the signature. As a result, adding a defaulted parameter or refactoring a parameter type from a `class` to a `struct` breaks wire compatibility with already-deployed peers.
 
-The use of the Swift language to express these network protocols is a powerful abstraction which removes users of distributed actor systems from the specific details of networking and serializing data as it crosses the process boundary. The serialization and IO mechanisms used by a distributed actor system are entirely pluggable, and system developers are free to use any mechanism they see fit.
-
-One place where the abstraction falls short is in how the remote calls are _identified_. While remote calls can be made using any IO and any serialization system, the accessor to the target function to be invoked is using Swift's normal mangling mechanism. This un-necessarily ties the distributed actor system to Swift's internal implementation details, and makes API evolution more difficult.
-
-Another implication of using plain Swift protocols for API boundary declarations is that they are now the source of truth for which methods a remote peer can accept. This is both a feature, and a challenge. By design Swift distributed actors enable the use of plain Swift to express these API contracts – instead of reaching for external Interface Definition Languages – like some other RPC systems do. This means that evolution of these APIs became un-necessarily entangled with Swift's strict ABI needs which don't necessarily apply equally for a distributed system where only the wire compatibility of sent messages should actually matter.
-
-Protocol evolution is the defining feature of any RPC system. It is crucial for Swift to provide a well-defined, and pleasant to use way to evolve APIs, in order to give developers the confidence and peace of mind when adopting distributed actors in their long-term projects.
-
-This proposal offers a comprehensive set of tools to approach API evolution of distributed methods aimed at solving the above challenges.
+This proposal extends `@abi` ([SE-0476](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0476-abi-attr.md)) so a single declaration can carry one `@abi` attribute for each shipped signature with fewer parameters. Each attribute emits a *compatibility entry point* that forwards to the current implementation with default values. This proposal also describes an independent mangling change that erases the nominal type kind (`class`, `struct`, or `enum`) from distributed target identifiers. Refactoring a `class` payload to a `struct` then keeps the same identifier on the wire.
 
 ## Motivation
 
-Today, the distributed actor system runtime uses Swift's default mangling scheme for identifying distributed calls. This was a simple default, however we knew we'd have to revisit it at some point in order to provide more flexible API evolution semantics, which are of utmost importance to systems spanning multiple processes and versions of the application code.
+Distributed systems rarely upgrade every client and server at the same instant. Older clients keep sending requests to upgraded servers while new clients adopt added parameters. Swift's distributed actor model lets you write remote interfaces directly in Swift without external Interface Definition Languages. Coupling remote call identifiers to Swift's full ABI mangling complicates evolving a published API.
 
-The problem space can be split into two general areas:
+### Adding parameters without accumulating overloads
 
-- un-wanted effects of the mangling on remote call identifiers,
-- limitations in API evolution mechanisms.
-
-### Un-wanted effects of the default mangling 
-
-The first problem is the "accidental" and un-wanted effect of re-using Swift's default mangling scheme for distributed call identifiers is exemplified by the following situation: A distributed method parameter of type `Greeting`, of an actor using `Codable` as its serialization requirement is at-first, declared as follows:
+Suppose you publish a `Greeter` service in v1:
 
 ```swift
-// API module @ v1
-final class Greeting: Codable { ... }
-
-protocol Greeter: DistributedActor where ActorSystem: DistributedActorSystem<any Codable> {
-  distributed func greet(_: Greeting) -> String
-}
-```
-
-The first problem stemming from the naive reuse of Swift's mangling is that it includes the kind of nominal type that the `Greeting` is in the method's mangling, and therefore if the "client code" were to use this API, but the server application were to update its `Greeting` declaration to be a `struct` (as perhaps it should have been to begin with):
-
-```swift
-// API module @ v2
-struct Greeting: Codable { ... } // (!) accidental identifier break
-
-protocol Greeter: DistributedActor where ActorSystem: DistributedActorSystem<any Codable> {
-  distributed func greet(_: Greeting) -> String
-}
-```
-
-A call made from a client which has a `class Greeting` declaration, making a call to a server implementation which has a `struct Greeting` would result in different remote call identifier manglings and therefore fail to "find" the remote invocation target, forcing the actor system to throw an error that the method was "not found". This is very subtle and unexpected, because remote call arguments are serialized into some form of bytes, and then back again, the fact that the type changed from a class to struct should not matter as long as the serialized bytes can still be used to deserialize the type on the recipient process.
-
-### No ability to evolve APIs
-
-A common requirement for published APIs is to be able to evolve them, most commonly by adding new parameters. This is possible with distributed actors, however only in a limited fashion. Let us consider the previous `greet(_:)` method, and how now a new requirement forces the API to also accept _who_ we should greet. Implementation wise this could be moving from saying `"Hello!"` to `"Hello \(name)"`. 
-
-The change in business logic is simple, however because we had published our API surface without this name parameter, we still need to keep supporting the "old version" of the method:
-
-```swift
-// API module @ v2
-
-protocol Greeter: DistributedActor where ActorSystem: DistributedActorSystem<any Codable> {
-  // available since v1
-  distributed func greet(_: Greeting) -> String
-  
-  // available since v2
-  distributed func greet(name: String, _: Greeting) -> String
-}
-```
-
-A naive and supported today way of handling this is to just keep adding new methods overloading the existing greet method and adding the new functionality, like this:
-
-```swift
-// Server module @ v2
-distributed actor HelloGreeter: Greeter {
-  distributed func greet(_: Greeting) -> String { "Hello!" }
-  distributed func greet(name: String, _: Greeting) -> String { "Hello \(name)!"}
-}
-```
-
-In simple examples this is still manageable, but as the number of overloads and versions grow, this can become hard to maintain.
-
-We'd prefer to be able to have one "latest" version of a distributed method, and have "legacy APIs" that can forward to the new implementation. 
-
-## Proposed solution
-
-### Evolving a distributed method with `@abi`
-
-You evolve a distributed method by changing its signature and keeping each signature you have already shipped in an `@abi` attribute ([SE-0476](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0476-abi-attr.md)). The snippets in this proposal assume `typealias DefaultDistributedActorSystem = LocalTestingDistributedActorSystem` at module scope.
-
-```swift
+// API module v1
 import Distributed
 
-distributed actor HelloGreeter {
-  @abi(distributed func greet(name: String) -> String) // the signature shipped in v1
-  distributed func greet(name: String, surname: String? = nil) -> String {
-    "Hello \(name) \(surname ?? "")"
+public struct Greeting: Codable, Sendable {
+  public var text: String
+}
+
+public protocol Greeter: DistributedActor
+  where ActorSystem: DistributedActorSystem<any Codable>
+{
+  distributed func greet(name: String, greeting: Greeting) -> String
+}
+
+public distributed actor HelloGreeter: Greeter {
+  public typealias ActorSystem = LocalTestingDistributedActorSystem
+
+  public distributed func greet(name: String, greeting: Greeting) -> String {
+    "\(greeting.text), \(name)"
   }
 }
 ```
 
-The method keeps a single implementation. The compiler gives it these entry points:
+In v2, you want `greet` to accept an optional `surname` parameter so callers can personalize the response and v1 clients keep working. Changing `greet(name:greeting:)` in place changes its mangled remote call identifier, so calls from v1 clients fail with a missing-target error. Today, you must keep the v1 method and add an overload:
 
-- `greet(name:surname:)` keeps its own mangled name. Code compiled against this version of `HelloGreeter` calls it and can pass a `surname`.
-- A *compatibility entry point* uses the mangled name of `greet(name:)`. It calls `greet(name:surname:)` with the `name` it received and the default value of `surname`.
+```swift
+// API module v2 (today)
+import Distributed
 
-For a distributed method, each entry point also has its own remote call identifier. In a module named `M`, the identifiers are:
+public protocol Greeter: DistributedActor
+  where ActorSystem: DistributedActorSystem<any Codable>
+{
+  distributed func greet(name: String, greeting: Greeting) -> String
+  distributed func greet(name: String, surname: String?, greeting: Greeting) -> String
+}
 
+public distributed actor HelloGreeter: Greeter {
+  public typealias ActorSystem = LocalTestingDistributedActorSystem
+
+  public distributed func greet(name: String, greeting: Greeting) -> String {
+    greet(name: name, surname: nil, greeting: greeting)
+  }
+
+  public distributed func greet(
+    name: String,
+    surname: String?,
+    greeting: Greeting
+  ) -> String {
+    let fullName = surname.map { "\(name) \($0)" } ?? name
+    return "\(greeting.text), \(fullName)"
+  }
+}
 ```
+
+Across several releases, every conforming actor accumulates forwarding overloads. Those overloads stay visible in source completion, risk ambiguity if you add default arguments, and force you to maintain boilerplate for every historical version of the API. Libraries built with library evolution face the same problem when you add a defaulted parameter to an ordinary public function. Keeping binary compatibility today requires writing a `@usableFromInline` forwarder annotated with `@abi` by hand.
+
+### Refactoring a parameter type between `class` and `struct`
+
+Swift's mangling encodes whether a nominal type is a `class` (`C`), a `struct` (`V`), or an `enum` (`O`). Suppose v1 declared `Greeting` as a `final class`:
+
+```swift
+// API module v1
+public final class Greeting: Codable, Sendable {
+  public let text: String
+  public init(text: String) { self.text = text }
+}
+```
+
+If v2 changes `Greeting` to a `struct` with the same `Codable` stored properties, the serialized bytes on the wire stay identical. Yet the mangled remote call identifier changes from `...8GreetingC...` to `...8GreetingV...`. A v1 client calling a v2 server fails with a missing-target error even though both peers encode and decode the same bytes.
+
+## Proposed solution
+
+### Evolving methods with relaxed `@abi`
+
+You evolve a method by updating its signature in place and recording each previously shipped signature in an `@abi` attribute ([SE-0476](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0476-abi-attr.md)). The snippets below assume `import Distributed` and `typealias DefaultDistributedActorSystem = LocalTestingDistributedActorSystem` at module scope, and omit the `greeting: Greeting` parameter for brevity where it is not under discussion.
+
+```swift
+distributed actor HelloGreeter {
+  @abi(distributed func greet(name: String) -> String) // shipped in v1
+  distributed func greet(name: String, surname: String? = nil) -> String {
+    let fullName = surname.map { "\(name) \($0)" } ?? name
+    return "Hello, \(fullName)"
+  }
+}
+```
+
+The method keeps a single implementation. The compiler emits these entry points:
+
+- The declaration `greet(name:surname:)` keeps its own mangled name. Callers compiled against v2 invoke it directly and can pass a `surname`.
+- A *compatibility entry point* uses the mangled name of `greet(name:)`. It forwards `name` and the current default value of `surname` to `greet(name:surname:)`.
+
+For a distributed method, each entry point also gets its own remote call identifier. In a module named `M`, the identifiers are:
+
+```text
 greet(name:)          $s1M12HelloGreeterC5greet4nameS2S_tYaKFTE
 greet(name:surname:)  $s1M12HelloGreeterC5greet4name7surnameS2S_SSSgtYaKFTE
 ```
 
-A client built against v1 sends the first identifier with one argument. The server runs the compatibility entry point, which calls `greet(name: name, surname: nil)`. A client built against v2 sends the second identifier with two arguments and reaches the implementation directly.
+A v1 client sends the first identifier with one argument. The server runs the compatibility entry point, which calls `greet(name: name, surname: nil)`. A v2 client sends the second identifier with two arguments and runs the implementation directly.
 
-This proposal relaxes these rules of the SE-0476 implementation:
+This proposal relaxes these SE-0476 restrictions:
 
-1. An `@abi` declaration may have fewer parameters than its declaration, if every parameter it leaves out has a default value. Such an `@abi` adds a compatibility entry point, and the declaration keeps its own mangled name.
-2. A declaration may have more than one `@abi` attribute, one for each signature you have shipped. At most one of them may have the same parameters as the declaration. That one keeps its SE-0476 meaning and replaces the declaration's mangled name.
+1. An `@abi` attribute on a function or method may declare fewer parameters than the declaration it attaches to, if every omitted parameter has a default value (or has an `Optional` type on a `distributed` protocol requirement). That `@abi` emits a compatibility entry point under the shipped name. The declaration keeps its own mangled name.
+2. A declaration may carry multiple `@abi` attributes, one for each shipped signature. At most one attribute may have the same parameter count as the declaration. That attribute keeps its SE-0476 meaning and replaces the declaration's mangled name.
 
-Today the compiler rejects both: a different number of parameters, and a second `@abi` as a duplicate attribute. SE-0476 itself only says that you never need more than one `@abi`.
+Each compatibility entry point carries an identifier that describes its own signature exactly. When `executeDistributedTarget` demangles an incoming identifier, the parameter count, parameter types, and return type match the accessor it finds. Compatibility entry points require no changes to `DistributedActorSystem`, invocation decoders, wire formats, or the Distributed runtime.
 
-The rules apply to all functions, because a library that evolves an ordinary function has the same problem. [Evolving regular functions](#evolving-regular-functions) describes that case.
+### Evolving across multiple releases
 
-### Remote calls need no runtime or wire changes
-
-Today, `executeDistributedTarget` finds the target by its identifier and demangles the identifier to get the parameter count, the parameter types and the return type. The distributed accessor it finds then decodes one argument for each of its own parameters, in declaration order.
-
-Each compatibility entry point has an identifier that describes exactly its own signature. The demangled types therefore always match the accessor that the lookup finds. As a result, nothing changes for distributed actor systems:
-
-- The client side records exactly the arguments of the signature it was compiled against.
-- The server side decodes generic substitutions and then arguments with `decodeNextArgument()`, as it does today.
-- The runtime, the `DistributedActorSystem` protocols and the wire format stay the same.
-
-Compatibility entry points are ordinary compiled code. The runtime looks up their accessor records the same way it looks up any distributed method, so the feature should also work on platforms whose Distributed runtime predates this proposal.
-
-Embedded Swift emits no accessor records. Instead, the compiler synthesizes one dispatch function for each distributed actor, with a branch for each identifier. Each compatibility entry point needs its own branch that decodes its own arguments.
-
-### Evolving across several releases
-
-You keep one `@abi` for every signature that clients may still use. The compatibility entry points pass arguments to the implementation by argument label, so you can add a new parameter at any position:
+You keep one `@abi` attribute for every signature that deployed clients may still call. Compatibility entry points match parameters by argument label, so you can insert a new defaulted parameter at any position. The snippet below shows three separate versions of `HelloGreeter`:
 
 ```swift
-// v1
+// Version 1
 distributed actor HelloGreeter {
   distributed func greet(name: String) -> String {
-    "Hello \(name)"
+    "Hello, \(name)"
   }
 }
 
-// v2
+// Version 2
 distributed actor HelloGreeter {
-  @abi(distributed func greet(name: String) -> String)
+  @abi(distributed func greet(name: String) -> String) // shipped in v1
   distributed func greet(name: String, surname: String? = nil) -> String {
-    "Hello \(name) \(surname ?? "")"
+    let fullName = surname.map { "\(name) \($0)" } ?? name
+    return "Hello, \(fullName)"
   }
 }
 
-// v3: `title` goes first
+// Version 3: `title` is inserted before `name`
 distributed actor HelloGreeter {
-  @abi(distributed func greet(name: String) -> String)
-  @abi(distributed func greet(name: String, surname: String?) -> String)
-  distributed func greet(title: String? = nil, name: String, surname: String? = nil) -> String {
-    "Hello \(title ?? "") \(name) \(surname ?? "")"
+  @abi(distributed func greet(name: String) -> String) // shipped in v1
+  @abi(distributed func greet(name: String, surname: String?) -> String) // shipped in v2
+  distributed func greet(
+    title: String? = nil,
+    name: String,
+    surname: String? = nil
+  ) -> String {
+    let parts = [title, name, surname].compactMap { $0 }
+    return "Hello, \(parts.joined(separator: " "))"
   }
 }
 ```
 
-On a v3 server, a v1 client sends `greet(name:)`. Its compatibility entry point calls `greet(title: nil, name: name, surname: nil)`. A v2 client sends `greet(name:surname:)`, and its compatibility entry point calls `greet(title: nil, name: name, surname: surname)`. A v3 client sends `greet(title:name:surname:)` and reaches the implementation directly.
+On a v3 server, a v1 client calls `greet(name:)` and reaches `greet(title: nil, name: name, surname: nil)`. A v2 client calls `greet(name:surname:)` and reaches `greet(title: nil, name: name, surname: surname)`. A v3 client calls `greet(title:name:surname:)` directly. A v2 client's `surname` argument never decodes into `title`, because every entry point decodes only the arguments in its own signature.
 
-A v2 client's `surname` never decodes as `title`, because every entry point decodes only the arguments its own signature declares. You can insert a parameter anywhere without changing how older clients' arguments decode.
+### Renaming distributed methods and computed properties
 
-If v3 drops the `@abi` for `greet(name:surname:)`, calls from v2 clients fail with "not found". The compiler cannot detect this, because it does not know which signatures you have shipped.
-
-> **Open:** An API digester rule that compares a module against its previous release could report a distributed signature that disappeared without a matching `@abi`.
-
-### Renaming methods and properties
-
-An `@abi` with the same parameters as its declaration keeps its SE-0476 meaning. It replaces the mangled name, and with this proposal it also replaces the remote call identifier. You can use it to rename a distributed method or computed property without breaking clients:
+An `@abi` attribute with the same parameter count as its declaration keeps its SE-0476 meaning and replaces the declaration's mangled name. Under this proposal, it also replaces the remote call identifier on distributed methods and distributed computed properties:
 
 ```swift
 distributed actor HelloGreeter {
-  @abi(distributed func tpoInName() -> String) // the name shipped in v1
-  distributed func typoInName() -> String { "hello" }
+  @abi(distributed func tpoInName() -> String) // shipped in v1
+  distributed func typoInName() -> String { "Hello" }
 
-  @abi(distributed var oldTitle: String)
+  @abi(distributed var oldTitle: String) // shipped in v1
   distributed var title: String { "Dr" }
 }
 ```
 
-Clients built against v1 send the identifier of `tpoInName()`, and the server runs `typoInName()`. Clients built against v2 send the same identifier, because the renamed method has no other entry point.
+All clients send the identifier of `tpoInName()` or `oldTitle`. The server runs `typoInName()` or `title`.
 
-> **Note:** With Swift 6.5, `@abi` on a distributed method changes its symbol name, but the remote call identifier still uses the method's own name. `@abi` on a distributed computed property crashes the compiler. This proposal makes `@abi` decide the remote call identifier in both cases.
-
-You can rename a method and add parameters in the same release. The `@abi` below adds a compatibility entry point under the old name, because it has fewer parameters. The new declaration keeps its own name:
+You can also rename a method and add parameters in the same release. Because the `@abi` attribute below has fewer parameters than the declaration, it adds a compatibility entry point under the old name, and the new declaration keeps its own name:
 
 ```swift
-@abi(distributed func tpoInName(name: String) -> String)
-distributed func typoInName(name: String, surname: String? = nil) -> String {
-  "Hello \(name) \(surname ?? "")"
-}
-```
-
-### Matching rules
-
-The compiler checks every `@abi` attribute that has fewer parameters than its declaration against these rules:
-
-- Every parameter of the `@abi` signature must match a parameter of the declaration with the same argument label and the same type. The compiler matches parameters with the same label in order.
-- Every parameter of the declaration that the `@abi` signature leaves out must have a default value.
-- The return type must be the same.
-- The declaration may not add `async` or `throws`, because the compatibility entry point could not call it with the effects of the shipped signature.
-- The generic signature must be the same.
-- The declaration kind must be the same: a `func` evolves from a `func`, and a `var` evolves from a `var`.
-
-These rules are stricter than SE-0476, which lets argument labels differ and lets the effects and the generic signature vary in compatible ways. The compatibility entry point matches parameters by label, so labels must stay the same.
-
-These declarations, inside `HelloGreeter`, show the two new diagnostics:
-
-```swift
-@abi(distributed func greet(name: String, age: Int) -> String)
-distributed func greet(name: String, surname: String? = nil, age: Int) -> String { "Hello \(name)" }
-// ✅ ok, 'surname' has a default value
-
-@abi(distributed func greet(name: String, age: Int) -> String)
-distributed func greet(name: String, surname: String, age: Int) -> String { "Hello \(name)" }
-// ❌ error: parameter 'surname' is not part of the signature in '@abi' and needs a default value
-
-@abi(distributed func greet(name: String) -> String)
-distributed func greet(fullName: String, surname: String? = nil) -> String { "Hello \(fullName)" }
-// ❌ error: parameter 'name' in '@abi' has no matching parameter
-```
-
-When the number of parameters is the same, the existing SE-0476 checks already reject a changed parameter type, return type or generic signature.
-
-> **Note:** This proposal does not support widening a parameter's type, for example from `Int32` to `Int64`. A future proposal could add this.
-
-> **Open:** This proposal does not allow evolving a distributed computed property into a method with parameters. That would need a `var` in `@abi` on a `func` declaration.
-
-### Protocols
-
-You put the `@abi` attributes on the protocol requirement:
-
-```swift
-protocol Greeter: DistributedActor where ActorSystem: DistributedActorSystem<any Codable> {
-  @abi(distributed func greet(name: String) -> String)
-  distributed func greet(name: String, surname: String?) -> String
-}
-
-distributed actor HelloGreeter: Greeter {
-  distributed func greet(name: String, surname: String? = nil) -> String {
-    "Hello \(name) \(surname ?? "")"
+// Version 2: renamed from `tpoInName(name:)` and gained `surname`
+distributed actor HelloGreeter {
+  @abi(distributed func tpoInName(name: String) -> String) // shipped in v1
+  distributed func typoInName(name: String, surname: String? = nil) -> String {
+    let fullName = surname.map { "\(name) \($0)" } ?? name
+    return "Hello, \(fullName)"
   }
 }
 ```
 
-A client can call `greet` through two identifiers today. A client that knows the concrete type uses the identifier mangled against `HelloGreeter`. A client that resolves a `@Resolvable` protocol uses the identifier mangled against the generated `$Greeter` stub type. The compiler emits that accessor with the protocol, and it calls the witness through the witness table. Each `@abi` on the requirement needs a compatibility entry point in both places.
+### Evolving regular functions in libraries
 
-At the protocol level, the compiler cannot see the default value that the witness declares, and a protocol requirement cannot declare default arguments.
-
-> **Open:** Where should the compatibility entry point at the protocol level get its default value? One option is to allow only Optional parameters, with `nil` as the default, in requirements. Another is to let the requirement declare the default.
-
-### Source compatibility for conforming types
-
-When a protocol requirement gains a parameter, existing conforming types no longer satisfy it:
+Libraries compiled with library evolution face the same boilerplate when you add a defaulted parameter to a public function. Today you must write a hidden forwarding function by hand:
 
 ```swift
-// Client library, written against API library v1
-distributed actor MockGreeter: Greeter {
-  distributed func greet(name: String) -> String { "mock!" }
-}
-
-// After updating to API library v2:
-// ❌ error: type 'MockGreeter' does not conform to protocol 'Greeter'
-```
-
-> **Open:** The compiler could accept a witness that matches one of the requirement's `@abi` signatures, with a warning, and synthesize the new signature from it. The synthesized witness would ignore any argument that the old signature does not have.
-
-### Forward compatibility
-
-A client built against a newer version can call a server that runs an older version. The client sends the identifier of the newest signature. The older server does not have that identifier, so the actor system reports a missing target. This is the same failure as calling a method that the server does not implement at all, and the server does not drop any argument without telling the client.
-
-An actor system that wants to avoid these failures can version itself as a whole. It can refuse to connect to peers that are too old, or reject calls to them with a compatibility error.
-
-### Code size
-
-Each `@abi` with fewer parameters adds a forwarding function and the distributed thunk for it. Outside Embedded Swift it also adds a distributed accessor with its async function pointers, an accessor record and the identifier string. In Embedded Swift it adds a branch and its decoding code to the actor's dispatch function. You can remove an `@abi` once no client uses that signature anymore.
-
-### Evolving regular functions
-
-The same relaxation helps libraries built with library evolution. Today, adding a parameter to a public function breaks binaries that call the old signature, unless you write a forwarding function by hand:
-
-```swift
-// MyLibrary v2, today
+// Library module v2 (today)
 public func greet(name: String, surname: String? = nil) -> String {
-  "Hello \(name) \(surname ?? "")"
+  let fullName = surname.map { "\(name) \($0)" } ?? name
+  return "Hello, \(fullName)"
 }
 
 @abi(func greet(name: String) -> String)
 @usableFromInline
-func __greet_v1(name: String) -> String {
+internal func __greet_v1(name: String) -> String {
   greet(name: name, surname: nil)
 }
 ```
 
-With this proposal, you write:
+With this proposal, you declare the compatibility entry point directly on `greet`:
 
 ```swift
-// MyLibrary v2, with this proposal
+// Library module v2 (proposed)
 @abi(func greet(name: String) -> String)
 public func greet(name: String, surname: String? = nil) -> String {
-  "Hello \(name) \(surname ?? "")"
+  let fullName = surname.map { "\(name) \($0)" } ?? name
+  return "Hello, \(fullName)"
 }
 ```
 
-An app built against v1 calls the symbol of `greet(name:)`, which v2 now exports as the compatibility entry point. An app built against v2 calls `greet(name:surname:)` and can pass a `surname`.
+Binaries built against v1 link against the compatibility entry point exported under the v1 symbol. Binaries built against v2 call `greet(name:surname:)` directly.
 
-A compatibility entry point evaluates default values inside the library. A call to the function itself evaluates them in the caller, as it does today.
+### Kind-erased parameter mangling for distributed targets
 
-> **Open:** Default values such as `#fileID` or `#line` would report the library's location when a compatibility entry point evaluates them. The compiler could reject such defaults on parameters that an `@abi` leaves out.
+As an independent change (which could also be proposed separately), the compiler can erase nominal type kinds (`C`, `V`, `O`) to Swift's existing `XY` ("other nominal type") mangling inside distributed target signatures. In module `M`, changing `Greeting` from `final class Greeting` to `struct Greeting` yields the same kind-erased identifier for `HelloGreeter.greet(name:greeting:)`:
 
-> **Open:** SE-0476 prints `@abi` in module interfaces, with a `@_silgen_name` fallback for older compilers. Compatibility entry points need an equivalent.
-
-> **Open:** The newest declaration could be `@export(implementation)` ([SE-0497](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0497-definition-visibility.md)). The library would then export only the original symbol, and each new release would not add a symbol that later releases must keep. The body would have to meet the `@inlinable` restrictions, and clients would keep the copy they compiled until you rebuild them. For distributed methods, this would not remove any compatibility entry point, because a client still sends the remote call identifier of the signature it was compiled against.
-
-### Changing the mangling of parameter types in remote call identifiers
-
-We also propose to fix a few minor yet easy to run into weaknesses of the currently used mangling scheme. These often show up _during development_ and hinder quick iteration with distributed actors while developing an app or service while keeping the other side of the communication running. This is often the case when e.g. developing a client/server system where we continue refactoring one of the sides and restarting the process (e.g. the client app), and while we refactor it, we notice that we made some mistake in a distributed method signature. It is nice to be resilient against such changes when possible, in order not to interrupt the developer's workflow with a full client _and_ service restart whenever such situation happens.
-
-This change is independent of the `@abi` relaxation, and we could propose it on its own. `@abi` cannot express a class-to-struct change, because `@abi` requires parameter types to match, and here the class and the struct are the same declaration at different points in time.
-
-#### Remove the parameter type kind information from the remote target identifier mangling
-
-> **Note: This may have to be opt-in with a flag. Or we make it configurable using which mangling scheme we should use?**
-
-In order to address the accidental breaking of wire protocol by changing a kind of a nominal type involved in a distributed method, we will drop the class/struct information from the mangling used by the runtime. This also matters in long term development, when some type was accidentally a reference type but should not have been, however one would hope these situations appear less frequently because, one would hope, the development team having a chance to review the code. Either way though, the ability to fix such mistakes on service boundaries is very important and we must provide support for it:
-
-For example, if we have a greet accepting a `class` parameter:
-
-```swift
-// v1 API
-final class Target: Codable {} 
-
-protocol Greeter: DistributedActor where ActorSystem: DistributedActorSystem<any Codable> {
-  distributed func greet(target: Target)
-}
+```text
+class Greeting   $s1M12HelloGreeterC5greet4name8greetingS2S_AA8GreetingCYaKFTE
+struct Greeting  $s1M12HelloGreeterC5greet4name8greetingS2S_AA8GreetingVYaKFTE
+kind-erased      $s1M12HelloGreeterC5greet4name8greetingS2S_AA8GreetingXYYaKFTE
 ```
 
-It should be possible to change this parameter type to a `struct` or perhaps an enum or even a `distributed actor` without breaking remote calls on this service boundary:
+Servers register both the kinded identifier and the kind-erased identifier for the same accessor. Existing clients continue to work. Upgraded clients can adopt kind-erased identifiers once their target servers support them.
+
+## Detailed design
+
+### Grammar and `@abi` roles
+
+The grammar of `@abi` is unchanged from SE-0476. This proposal lifts the parser's single-attribute restriction so a declaration may carry any number of `@abi` attributes.
+
+Using SE-0476's terminology, the compiler classifies each `@abi` attribute on a declaration solely by comparing its parameter count against the API-providing declaration. It ignores argument labels during classification:
+
+- A same-arity `@abi` has the same parameter count as the declaration. At most one same-arity `@abi` is allowed per declaration. It retains its SE-0476 role: it replaces the declaration's mangled name, and for `distributed` methods and computed properties it also determines the remote call identifier.
+- A fewer-arity `@abi` has strictly fewer parameters than the declaration. A declaration may carry any number of fewer-arity `@abi` attributes. None of them replaces the declaration's own ABI role. Each one synthesizes an ABI-only compatibility entry point that forwards to the declaration's effective symbol (the same-arity `@abi` symbol if one exists, or the declaration's own symbol otherwise).
+- The compiler rejects any `@abi` attribute with more parameters than the declaration.
+
+Attribute order on the declaration does not affect behavior. Suppose v2 placed a same-arity `@abi(distributed func tpoInName(name: String) -> String)` on `typoInName(name:)` so its symbol stayed pinned to `tpoInName`. If v3 adds a defaulted `surname` parameter to `typoInName`, that existing `@abi` now has fewer parameters and becomes a compatibility entry point for v1 and v2 callers, while `typoInName(name:surname:)` takes its own new symbol. If you also want v3's own symbol to stay pinned under `tpoInName`, add a same-arity `@abi(distributed func tpoInName(name: String, surname: String?) -> String)`.
+
+### Matching rules for compatibility entry points
+
+Every fewer-arity `@abi` attribute must follow SE-0476's rules for omitted non-ABI aspects (such as omitting access control, `@available`, and default argument expressions inside `@abi`) plus the rules below.
+
+#### Supported declaration kinds
+
+You can apply fewer-arity `@abi` attributes only to non-accessor `func` declarations: free functions, `struct` and `enum` methods (including `mutating` and `static`), `final` class methods, actor and `distributed actor` methods, protocol extension methods, and `distributed` protocol requirements.
+
+The compiler rejects fewer-arity `@abi` attributes on these declarations:
+
+- Initializers, subscripts, and property accessors, because they use specialized allocator and accessor entry conventions that this proposal does not cover.
+- Overridable (non-final) class methods, because a compatibility entry point cannot dispatch through subclass overrides that do not exist for the old signature, and subclasses cannot override an ABI-only declaration.
+- Non-distributed protocol requirements, because adding a parameter to a resilient protocol requirement changes the witness table layout for separately compiled conformers unless default witnesses are synthesized.
+
+On `@objc` Swift methods, a compatibility entry point exports only the Swift symbol and does not synthesize an Objective-C selector.
+
+The compiler emits compatibility entry points as non-inlinable ABI symbols inside the defining module. They use the same linkage as the declaration (`public` or `@usableFromInline`). You cannot attach a fewer-arity `@abi` to an `@_alwaysEmitIntoClient` declaration because it has no library symbol to forward to. On a `@backDeployed` declaration, `@backDeployed` applies only to the API declaration, and the compatibility entry point remains a normal library symbol.
+
+#### Base name and parameter matching
+
+The base name of a fewer-arity `@abi` signature may differ from the declaration's base name.
+
+The compiler binds the `@abi` parameter list to the declaration's parameter list using Swift's call-argument matching rules:
+
+1. Each `@abi` parameter matches a distinct declaration parameter with the same argument label (empty label `_` matches `_`) and a call-compatible type under SE-0476.
+2. Parameters sharing the same argument label bind in left-to-right order. A defaulted declaration parameter is skipped only when a later required parameter needs that argument, or when the types differ. Parameters with distinct labels may appear in any order.
+3. Every declaration parameter left unmatched must have a default value (except on `distributed` protocol requirements; see [Protocol requirements and witnesses](#protocol-requirements-and-witnesses)).
+
+Using Swift's call-argument matching order preserves the common pattern of appending a defaulted unlabeled parameter to a function whose earlier unlabeled parameter also has a default:
 
 ```swift
-// v2 API
-struct Target: Codable {} 
-
-protocol Greeter: DistributedActor where ActorSystem: DistributedActorSystem<any Codable> {
-  distributed func greet(target: Target)
+// v1 shipped `greet(_ name: String = "Caplin") -> String`
+// v2 appends `_ surname: String = ""`
+@abi(func greet(_ name: String) -> String)
+public func greet(_ name: String = "Caplin", _ surname: String = "") -> String {
+  surname.isEmpty ? "Hello, \(name)" : "Hello, \(name) \(surname)"
 }
+// ok: `_` binds to `name`, matching source calls like `greet("Caplin")`
 ```
 
-Clients which issue calls using the `v1` declaration against servers hosting `v2`, as well as clients using a `v2` declaration making calls against a server hosting a `v1` declaration both are supported, because the extra information on the kind of the parameter's nominal type will be erased from the mangling.
+Because compatibility entry points match parameters by argument label, you cannot rename an argument label and add a parameter in the same fewer-arity `@abi` attribute.
 
-In order to support previous Swift versions, it must be possible to accept a client using either version of API, compiled with an older version of Swift which _will include_ the type kind in the mangling, distributed method accessors are _still_ always emitted using both manglings, and we will provide a compiler flag to disable the "legacy support" when it is known that both sides of the communication are guaranteed to be on new-enough versions of Swift which can save some space in the binary.
-
-##### Compatibility analysis
-
-- Wire compatibility
-  - Client "new" distributed runtime / Server "old" distributed runtime
-    - :white_check_mark: mangling does not include class/struct information, server runtime retains 
-  - Client "old" distributed runtime / Server "new" distributed runtime
-    -  :warning: cannot use new mangling scheme, would result in not found methods
-- Source compatibility
-  - Client "new Swift" :arrow_right: Server "old Swift"
-  - Client "old Swift" :arrow_right: Server "new Swift"
-    - :white_check_mark: plain Swift semantics, changing class/struct usually has no impact on source
-      - `inout` parameters are not allowed in `distributed` methods
-
-## Open questions
-
-- The SE-0476 implementation allows a single `@abi` per declaration and requires the same number of parameters. Both relaxations need agreement from the Language Steering Group.
-- SIL and IRGen should emit more than one entry points for a declaration, or the Embedded dispatch function to add a branch for each compatibility entry point?
-- [Protocols](#protocols) leaves open where a compatibility entry point at the protocol level gets its default value.
-- [Source compatibility for conforming types](#source-compatibility-for-conforming-types) leaves open whether the compiler should accept a witness that matches an older signature.
-- [Evolving across several releases](#evolving-across-several-releases) leaves open whether the API digester should report a shipped signature that lost its `@abi`.
-- [Evolving regular functions](#evolving-regular-functions) leaves open how to handle defaults such as `#fileID`, how module interfaces print compatibility entry points, and whether the newest declaration should be `@export(implementation)`.
-- [Matching rules](#matching-rules) leaves open whether a computed property can evolve into a method.
-- Can a compatibility entry point's mangled name can collide with a real overload.
-
-## Source compatibility
-
-This proposal is purely source additive. Existing uses of `@abi` keep their meaning.
-
-## ABI compatibility
-
-This feature is intended to give libraries additional options to evolve APIs without breaking the corresponding ABIs.
-
-A declaration with an `@abi` that has fewer parameters keeps its own mangled name. Each such `@abi` adds an entry point under the shipped name. Existing symbols stay, and the feature only adds new ones.
-
-## Wire compatibility
-
-Evolving a method with `@abi` needs no change to the wire format, the runtime or the actor system. Clients send the same identifiers and arguments they send today.
-
-The mangling change for parameter types does affect wire compatibility. Switching outright to a mangling without class or struct information would break calls between processes built with older Swift versions and processes built with this proposal. The compiler therefore emits accessors under both manglings, as described above.
-
-## Implications on adoption
-
-The compiler emits the compatibility entry points into the module that declares the method. They need no new runtime support. A server built with a compiler that implements this proposal should accept calls from clients built with any earlier compiler.
-
-## Future directions
-
-### Falling back to an older entry point on the client
-
-A client built against v3 that calls `greet(name:)` passes default values for `title` and `surname`. It could send the identifier of the oldest `@abi` signature that covers the arguments it supplies, so that older servers can still answer. The client would have to compare each argument with its default value, and that check is only cheap for `nil`.
-
-### Consider support for removing optional parameters
-
-Today you cannot stop sending a parameter that another parameter replaces. You can document that `name` is no longer used, but clients still send it:
+These declarations inside `HelloGreeter` show valid matching and the diagnostics:
 
 ```swift
-distributed actor HelloGreeter {
-  distributed func greet(name: String?, age: Int) -> String { "Hello" }
+@abi(distributed func greet(name: String, greeting: Greeting) -> String)
+distributed func greet(
+  name: String,
+  surname: String? = nil,
+  greeting: Greeting
+) -> String {
+  let fullName = surname.map { "\(name) \($0)" } ?? name
+  return "\(greeting.text), \(fullName)"
 }
+// ok: `surname` has a default value
+
+@abi(distributed func greet(name: String, greeting: Greeting) -> String)
+distributed func greet(
+  name: String,
+  surname: String,
+  greeting: Greeting
+) -> String {
+  "\(greeting.text), \(name) \(surname)"
+}
+// error: parameter 'surname' is not part of the signature in '@abi' and needs a default value
+
+@abi(distributed func greet(name: String) -> String)
+distributed func greet(fullName: String, surname: String? = nil) -> String {
+  "Hello, \(fullName)"
+}
+// error: parameter 'name' in '@abi' has no matching parameter
 ```
 
-A compatibility entry point could accept a parameter that the declaration no longer has and ignore it:
+#### Parameter conventions, ownership, and variadics
+
+Each matched parameter pair must satisfy SE-0476's parameter call-compatibility checks. For regular functions (distributed methods disallow `inout` and require serializable parameters), forwarding imposes these concrete rules:
+
+- `inout` parameters forward by address (`&arg`). An omitted parameter cannot be `inout` because `inout` parameters cannot have default values.
+- `@autoclosure` parameters forward by invoking the closure (`arg()`) when passed to an `@autoclosure` declaration parameter. A plain closure parameter in `@abi` matching an `@autoclosure` declaration parameter also forwards `arg()`.
+- `borrowing` and `consuming` modifiers may differ only where SE-0476 allows and the parameter type is `Copyable`. For `~Copyable` types, ownership modifiers must match so forwarding introduces no copy.
+- A `sending` parameter in `@abi` may forward to a non-`sending` declaration parameter. A non-`sending` parameter in `@abi` cannot forward to a `sending` declaration parameter because the compatibility entry point cannot prove region isolation.
+- You cannot use variadic parameters (`T...`) or parameter packs (`each T`) in a compatibility `@abi` signature, nor can a compatibility `@abi` omit a variadic parameter or parameter pack.
+
+#### Default argument restrictions
+
+A compatibility entry point evaluates omitted parameters' default values inside the declaring module using the declaration's current default expressions. Direct calls evaluate default values at the call site. You cannot omit a parameter whose default value is a magic identifier (`#file`, `#fileID`, `#filePath`, `#function`, `#line`, `#column`, `#dsohandle`), `#isolation`, or a freestanding expression macro. This avoids substituting the library's source location or isolation for the caller's. Caller-context defaults stay valid on parameters that the `@abi` signature keeps, because callers supply those arguments themselves.
+
+Default expressions on omitted parameters must also compile in the compatibility entry point's isolation and availability context. The compiler rejects a fewer-arity `@abi` if an omitted parameter's default expression requires actor isolation incompatible with the compatibility entry point (such as a `@MainActor` default evaluated inside a nonisolated entry point under SE-0411), or if an omitted parameter's type or default expression requires newer platform `@available` versions than the declaration's original availability.
+
+#### Return type, effects, isolation, and generics
+
+The return type must satisfy SE-0476 return-type compatibility with the declaration.
+
+The declaration may drop `async` or `throws` relative to the `@abi` signature, because a compatibility entry point can be `async` or `throws` and call a synchronous or non-throwing implementation. The compiler rejects adding `async` or `throws` on the declaration relative to `@abi`. That rule applies to `distributed` methods too, because a `distributed` method also has a local Swift entry point invoked on the actor's isolation with its declared effects. `throws` and `rethrows` remain interchangeable under SE-0476. When both signatures throw, their thrown error types (`throws(E)`) must match.
+
+Actor isolation modifiers (`nonisolated`, `nonisolated(nonsending)`, `@concurrent`, `isolated` parameters, and actor-isolated `self`) must match under SE-0476 so the compatibility entry point uses the same calling convention and isolation boundary as the declaration.
+
+The generic signature must satisfy SE-0476 compatibility. An omitted parameter cannot introduce a new generic parameter or an opaque `some P` parameter, because doing so changes the declaration's generic signature.
+
+#### Redeclaration and collision checking
+
+Each compatibility entry point participates in ABI redeclaration checking in the declaration's context, as SE-0476 checks ABI-only declarations. Colliding with an existing overload, with another `@abi` attribute on the same declaration, or with the declaration's own symbol is a compile-time error.
+
+### Distributed calls and remote identifiers
+
+#### Same-arity `@abi` on distributed declarations
+
+Since SE-0476 (Swift 6.2), placing `@abi` on a `distributed func` changed its native symbol name and left its remote call identifier derived from the API name, and placing `@abi` on a `distributed var` crashed the compiler. Under this proposal, a same-arity `@abi` controls both the native symbol name and the remote call identifier for distributed methods and distributed computed properties.
+
+#### Fewer-arity `@abi` on distributed declarations
+
+For each fewer-arity `@abi` on a distributed method, the compiler synthesizes a local compatibility entry point under the `@abi` signature's mangled name. It also synthesizes the corresponding distributed thunk (`TE` mangling) and accessible-function record (`TEHF`), or in Embedded Swift, a branch in the actor's synthesized `_executeDistributedTarget` dispatch function.
+
+In non-Embedded Swift, `executeDistributedTarget` looks up the incoming remote call identifier in the accessible-function table, demangles the identifier to obtain the parameter and return types, and invokes the accessor. The accessor decodes each argument with `decodeNextArgument()`. Because each compatibility entry point has an identifier matching its own parameter list, the runtime demangles the exact types the accessor expects.
+
+In Embedded Swift, the compiler emits no accessible-function records and performs no runtime demangling. Instead, it synthesizes a length-bucketed dispatch function on each distributed actor with one branch per accepted identifier. Each compatibility entry point adds one branch that decodes its own arguments and passes default values for omitted parameters.
+
+### Protocol requirements and witnesses
+
+You declare evolved protocol methods by placing `@abi` attributes on the `distributed` protocol requirement:
 
 ```swift
-distributed actor HelloGreeter {
-  @abi(distributed func greet(name: String?, age: Int) -> String)
-  distributed func greet(age: Int, firstName: String = "", secondName: String? = nil) -> String {
-    "Hello \(firstName)"
+public protocol Greeter: DistributedActor
+  where ActorSystem: DistributedActorSystem<any Codable>
+{
+  @abi(distributed func greet(name: String, greeting: Greeting) -> String)
+  distributed func greet(
+    name: String,
+    surname: String?,
+    greeting: Greeting
+  ) -> String
+}
+
+public distributed actor HelloGreeter: Greeter {
+  public typealias ActorSystem = LocalTestingDistributedActorSystem
+
+  public distributed func greet(
+    name: String,
+    surname: String? = nil,
+    greeting: Greeting
+  ) -> String {
+    let fullName = surname.map { "\(name) \($0)" } ?? name
+    return "\(greeting.text), \(fullName)"
   }
 }
 ```
 
-Clients built against the old signature keep working, and new clients no longer send `name`. Ignoring an argument without telling the caller changes behavior, so the declaration would need to opt in explicitly.
+A remote client addresses a protocol method by one of these identifiers:
+
+- A client holding the concrete actor type (or calling through a generic constraint `<T: Greeter>`) sends the identifier mangled against `HelloGreeter`.
+- A client resolving a `@Resolvable` protocol sends the identifier mangled against the generated `$Greeter` stub type. The compiler emits that accessor with the protocol and dispatches through the witness table.
+
+For each fewer-arity `@abi` on a `distributed` protocol requirement, the compiler emits a compatibility entry point on the `$Greeter` stub and on every conforming concrete actor. If a conforming actor already defines an explicit member or a direct `@abi` attribute with the shipped signature, that concrete definition takes precedence and suppresses the requirement-derived entry point.
+
+Because concrete actor entry points are emitted in the conforming actor's module, every conforming module must be rebuilt against the updated protocol to emit concrete-type compatibility entry points. A retroactive conformance declared in a third module cannot add compatibility entry points to an actor compiled elsewhere.
+
+#### Default values on protocol requirements
+
+Protocol requirements in Swift cannot declare default argument expressions, and the `$Greeter` stub's compatibility entry point cannot see a conforming witness's default expression at the protocol declaration site. Every parameter omitted by a fewer-arity `@abi` on a `distributed` protocol requirement must therefore have an `Optional` type (including `T?` for a generic parameter `T`).
+
+All compatibility entry points derived from a protocol requirement pass `nil` for those omitted parameters, so a v1 client gets identical behavior whether it resolves the actor as concrete `HelloGreeter` or as `$Greeter`. If a conforming witness declares a non-`nil` default argument on a parameter omitted by a requirement's `@abi`, the compiler warns that remote calls through the protocol pass `nil` instead of that default.
+
+#### Source compatibility for conforming types
+
+Adding a parameter to a protocol requirement breaks source compatibility for existing conforming types (such as client-side mocks) until they add the new parameter:
+
+```swift
+// Client test target written against v1
+distributed actor MockGreeter: Greeter {
+  typealias ActorSystem = LocalTestingDistributedActorSystem
+  distributed func greet(name: String, greeting: Greeting) -> String { "mock" }
+}
+// After updating to v2:
+// error: type 'MockGreeter' does not conform to protocol 'Greeter'
+```
+
+[Open questions](#open-questions) discusses whether the compiler should synthesize a forwarding witness from a conformer that still implements one of the requirement's `@abi` signatures.
+
+### Regular functions and library evolution
+
+Outside `distributed` actors, compatibility entry points let libraries built with library evolution add defaulted parameters to public functions and methods without hand-written `@usableFromInline` forwarders.
+
+#### Preserving default-argument generator symbols
+
+In a library built with library evolution, callers evaluate a default argument by invoking a compiler-generated *default-argument generator* symbol (`fA<index>_`). The symbol is mangled with the callee's full signature and the parameter's 0-based index among all parameters in that signature. Consider v2 and v3 of a public library function:
+
+```swift
+// Version 2
+public func greet(name: String, surname: String? = nil) -> String {
+  let fullName = surname.map { "\(name) \($0)" } ?? name
+  return "Hello, \(fullName)"
+}
+
+// Version 3
+@abi(func greet(name: String) -> String)
+@abi(func greet(name: String, surname: String?) -> String)
+public func greet(
+  title: String? = nil,
+  name: String,
+  surname: String? = nil
+) -> String {
+  let parts = [title, name, surname].compactMap { $0 }
+  return "Hello, \(parts.joined(separator: " "))"
+}
+```
+
+A binary compiled against v2 that called `greet(name: "Caplin")` compiled references to two library symbols: v2's default-argument generator for `greet(name:surname:)` at index 1 (`surname`), and `greet(name:surname:)` itself. In v3, `greet`'s own default-argument generator for `surname` has a new mangled name under `greet(title:name:surname:)` at index 2.
+
+To keep v2 binaries linking and running against v3, for every parameter in a fewer-arity `@abi` whose matched parameter on the declaration has a default value, the compiler emits a forwarding default-argument generator under the `@abi` signature's mangled name and the parameter's 0-based index in that `@abi` signature. That generator delegates to the declaration's current default-argument generator for the matched parameter, so v2 binaries receive the declaration's current default value at runtime (standard Swift library-evolution behavior). Emitting a generator for a parameter that gained a default only in a later release is ABI-additive. It participates in normal redeclaration collision checking.
+
+Because SE-0476 forbids default expressions inside `@abi`, removing a previously shipped default argument on a kept parameter (or replacing it with a caller-side default such as `#fileID`, which has no generator symbol) stops the compiler from emitting that forwarding generator. Doing so breaks existing binaries that reference the old generator symbol. Library authors must keep defaults on kept parameters that shipped with defaults (unless a future extension adds syntax to mark shipped defaults inside `@abi`).
+
+#### Resilient actors and dispatch thunks
+
+Overridable class methods cannot carry fewer-arity `@abi` attributes, and `final` class methods are devirtualized without vtable entries. Public methods on resilient actors are non-overridable reference-type methods with resilient metadata that external clients call through dispatch thunks (`Tj`) and method descriptors (`Tq`). For a resilient actor method that has a vtable entry, each compatibility entry point receives its own method descriptor, dispatch thunk, and vtable entry under the shipped name.
+
+The compiler appends compatibility entry points after all regular class or actor members in the vtable. Clients that do not synthesize compatibility entry points therefore compute the same vtable offsets for every regular member. External resilient clients bind through method descriptors, so inserting new regular members before the trailing compatibility entries in later releases preserves binary compatibility.
+
+#### Module interfaces
+
+Clients never call a compatibility entry point directly in source code; they compile calls against the current API declaration. In `.swiftinterface` files, the compiler prints all `@abi` attributes behind a `#if compiler(>=5.3) && $<FeatureName>` guard, falls back to printing only the same-arity `@abi` (if present) behind SE-0476's feature guard for compilers supporting SE-0476 only, and falls back to `@_silgen_name` for earlier compilers where SE-0476 allows it. A compiler that drops fewer-arity `@abi` attributes while reading a `.swiftinterface` still builds valid client code.
+
+### Forward compatibility and rolling upgrades
+
+When a v2 client calls a v1 server, the v2 client sends the identifier of the v2 signature. The v1 server has no entry point for that identifier, so its `DistributedActorSystem` reports a missing-target error, identical to calling any method introduced in v2. The server never silently discards arguments the client sent.
+
+During a rolling deployment, upgrade servers before clients start calling a newly evolved signature. Systems that need mixed-version interoperability can avoid calling the new signature until the server fleet upgrades, negotiate a peer version at the actor-system layer, or adopt client-side fallback if added later (see [Future directions](#future-directions)).
+
+### Code size
+
+Each fewer-arity `@abi` attribute adds these artifacts to the declaring module:
+
+- It adds a forwarding function, and for resilient actors, a dispatch thunk and method descriptor.
+- For regular resilient functions with matched defaulted parameters, it adds one small forwarding default-argument generator per defaulted parameter.
+- For distributed methods outside Embedded Swift, it adds a distributed thunk, a distributed accessor with its async function pointers, an accessible-function record, and an identifier string literal. A `@Resolvable` protocol requirement emits a second set for the `$Protocol` stub.
+- For distributed methods in Embedded Swift, it adds a branch and argument-decoding code in the actor's synthesized dispatch function.
+
+You can remove an `@abi` attribute once no deployed client or binary relies on that signature. Dropping a shipped `@abi` prematurely causes runtime missing-target errors (or dynamic link failures for regular libraries), because the compiler has no history of previously released modules. An API digester rule comparing a module against its previous release can catch accidental removals (see [Open questions](#open-questions)).
+
+### Kind-erased parameter type mangling
+
+This component is independent of `@abi` and could be separated into its own proposal. `@abi` cannot express changing a parameter type from a `class` to a `struct`, because the `class` and the `struct` are the same declaration at different points in time.
+
+#### Mangling rule
+
+When kind-erased target mangling is enabled, the mangler emits Swift's existing `XY` (`OtherNominalType`) mangling instead of `C` (`class`), `V` (`struct`), or `O` (`enum`) for nominal types inside the signature of a distributed method or computed property. This covers parameter types, return types, generic arguments, and enclosing parent types of nested types. It includes standard-library and SDK nominal types that lack a dedicated short mangling substitution, such as `Duration`, `Span`, `Foundation.UUID`, and `Foundation.Date`.
+
+These types keep their existing mangling:
+
+- The enclosing distributed actor's own type keeps `C`, because a distributed actor is always a class and erasing it would change every identifier even when no parameter uses a non-substituted nominal type.
+- Types with dedicated Swift standard mangling substitutions (`String`, `Int`, `Array`, `Optional`, `UnsafeRawPointer`, and others) keep their standard substitutions (`SS`, `Si`, `Sa`, `Sg`, `SV`), so methods using only those types keep identical identifiers.
+
+Protocols keep `P` (so changing a `class` to `any P` still changes the identifier), type aliases follow their underlying type, and Clang-imported types (such as `NSDate` and `CGPoint`) keep their Clang mangling (so refactoring between a Clang type and a Swift struct does not unify their identifiers).
+
+#### Wire-format caveat
+
+Erasing the nominal kind ensures that two peers compute the same remote call identifier. Wire compatibility still requires compatible serialization formats on the wire. Refactoring a `final class` to a `struct` with the same `Codable` stored properties preserves wire compatibility for standard `Codable` encoders. Refactoring a `class` or `struct` to an `enum` or a `distributed actor` breaks wire decoding at `decodeNextArgument()`, because an `enum` encodes a case discriminator and a `distributed actor` encodes its `ID`.
+
+#### Runtime update and dual registration
+
+In non-Embedded Swift, `executeDistributedTarget` demangles identifiers through `TypeDecoder.h`. `MetadataLookup.cpp` already accepts `NodeKind::OtherNominalType` regardless of whether the resolved type is a `class`, `struct`, or `enum`. Today's shipping `TypeDecoder.h` handles `NodeKind::OtherNominalType` only inside bound generic types (`BoundGenericOtherNominalType`). Decoding top-level `XY` nominal types requires adding `case NodeKind::OtherNominalType:` in `decodeMangledType` (included in the prototype's `include/swift/Demangling/TypeDecoder.h`). On older runtimes without that change, any incoming erased identifier containing an `XY` type fails with `invalidParameterCount`.
+
+Embedded Swift has no runtime `TypeDecoder` and matches identifier strings directly in its synthesized dispatch function, so it needs no runtime change.
+
+On servers, the compiler emits an accessible-function record for the kinded identifier and a second record for the kind-erased identifier whenever the two differ. Both records point to the same distributed accessor function. In Embedded Swift, the dispatch function adds a branch for the second identifier string. Combined with N `@abi` signatures on a method containing a non-substituted nominal type, a concrete actor registers up to 2N identifier records, and a `@Resolvable` protocol actor registers up to 2N records on the actor plus up to 2N records on the `$Protocol` stub.
+
+#### Two-phase rollout
+
+A client sending erased identifiers fails against any server built without the feature or running an older runtime. Safe deployment in a mixed fleet therefore requires you to separate server acceptance from client emission:
+
+1. Servers built with the new compiler and updated runtime register both kinded and erased identifiers, and clients continue sending kinded identifiers by default.
+2. Once all target servers accept erased identifiers, clients opt in through a compiler flag or upcoming feature flag to send erased identifiers.
+3. A separate compiler flag lets servers omit the kinded identifier record once no older clients remain.
+
+| Client identifier | Server build and runtime | Result |
+| --- | --- | --- |
+| Kind-erased (`XY`) | Built with feature, updated runtime | Works across compatible `class`/`struct` refactorings |
+| Kind-erased (`XY`) | Built with feature, older runtime | Fails with `invalidParameterCount` for signatures containing `XY` |
+| Kind-erased (`XY`) | Built without feature | Fails with target not found |
+| Kinded (current) | Built with feature, any runtime | Works, because the server also registers the kinded identifier |
+| Kinded (current) | Built without feature | Unchanged from today |
+
+## Source compatibility
+
+Adding fewer-arity `@abi` attributes to functions, concrete actor methods, or properties is source-additive. Existing code without these attributes compiles identically.
+
+These cases affect source compatibility:
+
+- Adding a parameter to a `distributed` protocol requirement requires existing conforming types to update their witnesses when rebuilt against the new protocol (unless compatibility witness synthesis is adopted; see [Open questions](#open-questions)).
+- Kind-erased mangling itself is source-additive. Refactoring a `class` parameter type to a `struct` still carries normal Swift source-compatibility implications around reference semantics, identity (`===`), and subclassing.
+
+## ABI compatibility
+
+Fewer-arity `@abi` attributes are ABI-additive. The declaration keeps its own mangled name (or its single same-arity `@abi` name), and each fewer-arity `@abi` exports an additional compatibility entry point with the same linkage as the declaration (plus a dispatch thunk, method descriptor, and forwarding default-argument generators where applicable) under the shipped mangled name. Existing exported symbols and regular vtable entry offsets remain unchanged.
+
+## Wire compatibility
+
+Each part of this proposal has its own wire-compatibility profile:
+
+1. Fewer-arity `@abi` compatibility entry points require no change to the wire format, `DistributedActorSystem`, decoders, or runtime. Clients built with any previous Swift compiler send the same identifiers and arguments they send today.
+2. Making same-arity `@abi` control the remote call identifier on `distributed` declarations is a wire-visible behavior change for any existing code that placed an SE-0476 `@abi` attribute on a `distributed func` in Swift 6.2. Swift 6.2 changed only the native symbol name, left the remote call identifier derived from the API name, and crashed on `distributed var`. Aligning remote call identifiers with `@abi` fixes that inconsistency, though deployed systems that already used `@abi` on a `distributed func` would see their identifier change unless the compiler registers the old API-derived identifier during a transition or gates the change behind an upcoming feature flag.
+3. Kind-erased parameter mangling requires the `TypeDecoder.h` runtime update on servers and the two-phase rollout described in [Two-phase rollout](#two-phase-rollout).
+
+## Implications on adoption
+
+You can adopt `@abi` compatibility entry points in a module without new runtime entry points, because the compiler emits all compatibility entry points directly into the declaring module. Servers built with a compiler implementing this proposal should accept calls from clients built with earlier Swift versions and run on older Distributed runtimes; compatibility with older shipping runtimes must be verified before review. Removing a previously shipped `@abi` attribute breaks older clients and binaries.
+
+Adopting kind-erased parameter mangling requires updating the Swift runtime on servers (outside Embedded Swift) before clients emit kind-erased identifiers. You must complete server rollout before turning on client-side erased emission, or remote calls to older servers will fail.
+
+## Future directions
+
+### Client-side fallback to an older entry point
+
+A v3 client calling `greet(name: "Caplin")` passes default values for `title` and `surname`. If the compiler could detect when every argument omitted by an older `@abi` signature equals its default value, the client could send the oldest matching `@abi` identifier so v1 and v2 servers could still answer. Checking equality with an arbitrary default expression at runtime works only for trivial defaults like `nil`, or at call sites where the caller omitted the argument in source.
+
+### Removing obsolete parameters
+
+Sometimes a parameter becomes obsolete after another parameter replaces it, such as replacing `name: String?` with `firstName: String` and `secondName: String?`. Today you can document that `name` is ignored, yet new clients still transmit it. A future extension could allow an opt-in `@abi` attribute to list a parameter that the current declaration removed; the compatibility entry point would accept and discard it for old clients, and new clients would stop sending it. Because silently ignoring a caller's argument changes behavior, this requires explicit opt-in syntax.
+
+### Widening parameter types
+
+A future proposal could permit widening a parameter type between `@abi` and the declaration (for example, `Int32` to `Int64`) by synthesizing the widening conversion in the compatibility entry point.
+
+### Evolving a distributed computed property into a method
+
+This proposal restricts fewer-arity `@abi` attributes to `func` declarations. Allowing `@abi(distributed var oldTitle: String)` on a `distributed func` whose parameters all have default values would let you evolve a computed property into a parameterized method without breaking existing clients.
+
+### Compatibility witnesses for evolved protocols
+
+When a `distributed` protocol requirement gains a parameter with `@abi`, the compiler could accept a conforming type that still implements one of the requirement's `@abi` signatures, emit a warning, and synthesize the newer requirement witness by ignoring the newly added parameters. That would preserve source compatibility for existing conformers (such as client mock actors) when upgrading an API module.
+
+### `@export(implementation)` for regular library functions
+
+For regular functions in resilient libraries, marking the newest declaration `@export(implementation)` ([SE-0497](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0497-definition-visibility.md)) could avoid accumulating a new exported symbol for each intermediate release. The body would have to satisfy `@inlinable` restrictions, and compatibility entry points would still need an internal implementation symbol to forward to (or inline the body). For distributed methods, `@export(implementation)` does not remove any compatibility entry point, because remote clients still send the identifier of the signature they compiled against.
+
+### API digester support
+
+Extending `swift-api-digester` to record remote call identifiers and `@abi` compatibility entry points would let CI flag any release that accidentally drops a previously shipped signature.
 
 ## Alternatives considered
 
 ### A separate `@Evolving` attribute
 
-The previous revision of this proposal introduced `@Evolving(<baseline signature>)`, and every version of a method sent the baseline's remote call identifier. That design needs more changes than the one proposed here:
+The initial revision of this proposal introduced `@Evolving(<baseline signature>)`, where every version of a method sent the baseline's remote call identifier. That approach has these drawbacks compared to relaxing `@abi`:
 
-- The runtime takes the parameter count and types from the identifier, so it would decode the baseline's arguments only. It would need to read them from the target accessor instead. The decoder would also need a way to report that the client sent no more arguments.
-- Every version shares one identifier, so a parameter inserted in the wrong position decodes into the wrong parameter without an error. Stacking several `@Evolving` attributes was the only way to let the compiler check the order.
-- A server running an older version ignores arguments that a newer client sends, without an error.
-- It adds an attribute that overlaps with `@abi`.
+- The runtime demangles parameter counts and types from the remote call identifier, so sharing one identifier across versions forces runtime and decoder changes. The runtime would have to read parameter metadata from the target accessor instead, and decoders would need a way to report end-of-arguments.
+- Sharing one identifier decodes arguments by position, so inserting a parameter before an existing parameter silently decodes the wrong argument unless you stack attributes for every intermediate version and enforce append-only rules.
+- An older server receiving a call from a newer client silently discards extra arguments without signaling an error.
+- It introduces a new attribute whose syntax and purpose overlap with `@abi`.
 
-### One identifier for every version, with relaxed `@abi`
+### One identifier for every version, spelled with `@abi`
 
-A variation of the previous alternative spells the baseline with `@abi` instead of `@Evolving`, and keeps a single identifier for every version. It still needs the runtime and decoder changes, and it still decodes by position. It also gives `@abi` a different meaning for distributed declarations only, because the native symbol could not use the baseline's mangling when the parameter counts differ.
+A variation spells the baseline with `@abi` instead of `@Evolving` while still sending one identifier for every version. It keeps the runtime, decoder, positional-decoding, and silent-argument-dropping drawbacks of `@Evolving`. It also gives `@abi` a special meaning on `distributed` declarations that conflicts with native Swift ABI, because a native symbol cannot share one mangling across different parameter counts.
+
+### Hidden forwarding overloads or macros
+
+Libraries can already keep old entry points by writing separate `@available(*, unavailable)` or `@_disfavoredOverload` forwarding functions, or by generating them with an attached peer macro. Manual forwarders scale poorly across multiple releases and clutter source code. Peer macros cannot inspect protocol requirements from a conforming type across modules, cannot participate cleanly in SE-0476 ABI role checking, and cannot generate resilient default-argument generator forwarding symbols or actor vtable entries without compiler support.
+
+### Sidecar ABI history files
+
+The compiler could read previously shipped signatures from an API digester JSON baseline file and synthesize compatibility entry points automatically. That hides ABI commitments outside source code, complicates single-file builds and SwiftPM workflows, and makes intentional removal of obsolete signatures harder to review in code diffs.
 
 ### Stable names
 
-A distributed method could declare a short name, such as `@StableName("greet")`, to use as its remote call identifier. The [Swift Erlang actor system](https://github.com/otp-interop/swift-erlang-actor-system) implements this with macros today. Stable names shorten identifiers and help with interoperability. They cannot express overloads, and they do not help when you add parameters. A separate proposal could add them.
+A distributed method could declare a short manual name, such as `@StableName("greet")`, as its remote call identifier (as implemented with macros in the [Swift Erlang actor system](https://github.com/otp-interop/swift-erlang-actor-system)). Stable names shorten wire identifiers and help cross-language interoperability. They cannot distinguish overloads and do not solve adding parameters to an existing method. Stable names are complementary and can be proposed independently.
 
-### Force "Request/Response" message style as only way of evolving remote calls
+### Requiring Request/Response message structs
 
-We could do nothing and just document how very fragile the remote call identifiers are. Once published, a distributed method can never change in any way.
-
-We could encourage developers to adopt an RequestObject / ResponseObject style, similar to other messaging systems which fully embrace their *message* based nature (e.g. Akka, gRPC) rather than a more *procedure* based nature (e.g. Thrift, Orleans), which would force developers to alway adopt the following shape for distributed calls:
+Some RPC frameworks (such as gRPC with Protocol Buffers) enforce a single message-object parameter per method and delegate all evolution to the serialization format:
 
 ```swift
-distributed func hello(request: HelloRequest) -> HelloResponse { ... }
+// Signature fragment
+distributed func greet(request: GreetRequest) -> GreetResponse
 
-struct HelloRequest: Codable { ... } 
-struct HelloResponse: Codable { ... } 
+struct GreetRequest: Codable { var name: String }
+struct GreetResponse: Codable { var text: String }
 ```
 
-Such shape reverts the expressive nature of 
+Actor systems and developers can already adopt this style today by constraining `SerializationRequirement` or wrapping arguments in structs. Requiring it as the only evolution mechanism forces boilerplate wrapper types onto every distributed method and sacrifices Swift's native multi-parameter call syntax, especially on resource-constrained targets where extra wrapper types and external IDLs add overhead.
 
-This is not acceptable because versioning and API evolution is just a fundamental problem of distributed system programming, on however small or large scale, and as a core language feature aiming to simplify this problem space for developers distributed actors _must_ provide a good story for api evolution and versioning.
+### Identifying distributed methods by base name only and disabling overloads
 
-The necessity of this can be witnessed when comparing to any other popular RPC library where API evolution often are at the forefront of the library's design philosophy. E.g. protocol buffers handle this via an "[all fields are optional](https://protobuf.dev/programming-guides/dos-donts/)" approach which makes it possible to easily drop not-used-anymore values and keep evolving messages this way. Other actor runtimes such as Akka leave the versioning to the [underlying serialization layer](https://doc.akka.io/docs/akka/current/serialization.html) (e.g. protocol buffers), or choose to version the entire DistributedActor which is [how Grains are versioned in Orleans](https://learn.microsoft.com/en-us/dotnet/orleans/grains/grain-versioning/grain-versioning).
-
-In theory we could say distributed actors don't offer any evolution mechanisms and force developers to adopt other message serialization mechanisms such as Google Protocol Buffers and force developers to only write distributed methods which have a single parameter which is "the message" that is then defined using an external IDL file and source generate the message. This goes against the goal of distributed actors' seamless integration into the developer workflow without breaking out of the Swift-first workflow.
-
-If a developer and actor system implementation wanted to make this the way they handle messaging, this is possible to do today, and a system can require that a distributed method has only a single parameter, and have an `SerializationRequirement` that enforces e.g. the use of protocol buffers. Other than this providing a less than optimal developer experience -- reducing distributed actors to prior legacy systems like with bad usability, this is not a viable route if distributed actors are to become more widely adopted on platforms with specific code-size and serialization requirements and thus we cannot say this is the only route.
-
-### Disable overloads of distributed methods entirely & use basic name mangling
-
-This would be a source breaking and quite disruptive change, however it would mean that we could for example use just the base name of a distributed method as its identifier, and then for example special-treat any optional parameter as being allowed to be "missing" from incoming calls.
-
-This is somewhat similar to Thrift's method of evolution, where one may add `optional` parameters and if they are missing they are simply defaulted to nil on the recipient server.
-
-This change would be wire protocol breaking, or we would have to maintain both identifiers for the foreseeable future, as we would only identify methods using their base name. It would make distributed methods limited and unable to provide overloads which may or may not be acceptable.
-
-As for API evolution, the same mechanisms as discussed above would have to be employed. Only adding optional fields would be supported and we could special handle `Value?` optionals specifically, however any other new parameter must have a defaulted value or we would have to fail at runtime when receiving an invocation that is missing a value:
+Disallowing overloaded distributed methods and using only the base name as the remote call identifier would simplify identifiers, similar to Apache Thrift's evolution model where trailing optional parameters default to `nil`:
 
 ```swift
-// caller
-dist.hello(name: "Caplin")
-
-// recipient "v2" declaration
-distributed func hello(name: String, surname: String)
-// ❌ fail at runtime, attempt to 'decodeNextArgument' for surname and fail
-
-distributed func hello(name: String, surname: String = "")
-// ✅ don't provide value for surname, use the default
-
-distributed func hello(name: String, surname: String, age: Int = 23)
-// ❌ problematic, on one hand, this can fail with "not enough arguments"
-// but 
+// Caller sends ("greet", ["Caplin"])
+// Server v2 signature fragments:
+distributed func greet(name: String, surname: String = "") -> String
+// uses default for surname
+distributed func greet(name: String, surname: String) -> String
+// fails at runtime decoding surname
 ```
 
-This is similar to Thrift's versioning style, without the ability to remove fields and being order sensitive.
+This alternative breaks source compatibility for existing overloaded distributed methods, breaks wire compatibility unless servers keep emitting full mangled identifiers as well, and still suffers from positional decoding fragility when parameters are inserted before existing ones.
 
-### Tagged fields
+### Tagged parameters (`@FieldID`)
 
-Some RPC systems choose to "tag" fields which are then used to transfer the numbered identifiers rather than names of fields. A number may not be repeated and fields may be removed if they were optional. For forward compatibility, it is possible to ignore incoming parameters if their ID are not known, such are simply discarded.
-
-This idea would result in the following syntax:
+Assigning explicit numeric tags to each parameter allows reordering, removing optional parameters, and discarding unknown fields for forward compatibility:
 
 ```swift
-distributed func hello(
-  name: @FieldID(1) String, 
-  surname: @FieldID(2) String
+// Signature fragment
+distributed func greet(
+  name: @FieldID(1) String,
+  surname: @FieldID(2) String? = nil
 ) -> String
 ```
 
-Functions without tags cannot be backwards compatible, so you'd have to opt-in immediately expecting future evolution of an API which is a problematic downside of this approach.
+Methods without tags cannot evolve retroactively. You would have to annotate every distributed method up front in anticipation of future changes, and every `DistributedActorSystem` wire format would have to carry field IDs.
 
-### Server-side distributed method resolution
+### Server-side runtime overload resolution
 
-In this way we send over all labels and types, and based on that we perform RUNTIME overload resolution...
+Sending argument labels and types on the wire so the server performs overload resolution at runtime adds wire overhead and runtime complexity to every call without eliminating the need to maintain multiple method implementations.
 
-Seems too hardcore and overhead on the wire protocol.
+### Versioned APIs and per-instance `#available`
 
-### Version and per-instance-#availability
+Extending `#available` to check a remote actor's API version (such as `if #available(greeter, version: 2)`) only guards calls to avoid missing-target errors and does not evolve a method signature. Supporting it requires knowing a remote peer's version before sending a call, which forces a costly design such as:
 
-Some form of negotiating library version along with metadata on every distributed method would be possible, but after considering the implications we find that it does not help in actual evolution of APIs.
+- Exchanging version metadata for every distributed actor eagerly during connection setup, which adds handshake round trips and fails for actor systems that establish connections lazily on first call.
+- Making `#available` asynchronous (`if try await #available(...)`), which adds a network round trip on first contact with each actor type and increases latency on latency-sensitive transports.
 
-If we were to extend availability with feature to allow arbitrary version numbers, we could "version" APIs like this:
+In distributed systems, receiving a missing-target error (analogous to HTTP 404) is a normal failure mode that actor systems already handle through `throws`. Inspecting a server's capabilities belongs to optional server reflection (such as [gRPC Reflection](https://grpc.io/docs/guides/reflection/), which gRPC disables by default for security reasons).
 
-```swift
-protocol Greeter: DistributedActor where ActorSystem: DistributedActorSystem<any Codable> {
-  // "always available if you have the Greeter protocol"
-  // Implicitly "version 1" / "baseline"
-  distributed func greet() -> String
+## Open questions
 
-  @available(version: 2)
-  distributed func greet(name: String) -> String
-}
-```
-
-This approach attempts to prevent calling "not found" methods, and comes at a large cost of pre-exchanging information about available versions.
-
-Client code utilize an extended version of availability checking that is instance specific:
-
-```swift
-if #available(greeter, version: 2) { // problematic (!)
-  try await greeter.greet(name: "Caplin") // was available from "v2"
-} else {
-  // fallback
-  try await greeter.greet() // baseline / "v1" is always available
-}
-```
-
-Which is a pattern familiar to anyone who has worked with _platform availability_ (i.e. "if on macOS version higher than ..."). Implementing such check, however, is most difficult in a distributed system: it assumes prior knowledge **before** we attempt to send the message (!). This requires us to pre-exchange information between the server and the client. 
-
-This is problematic in practice, because how and *when* would we obtain this "available versions" information?
-
-#### Option 1) During actor system start and connection establishment exchange _all_ available version information
-
-We could, in theory, force an actor system which intends to use versioning in this scheme, to eagerly send all information about available actors and versions upon first connection. A naive implementation could be entirely eager during actor system creation:
-
-```swift
-let system = try await MyActorSystem("localhost:7337") // forced to eagerly connect
-//  [client] ----------------------> [server]
-//           HELLO
-//           <---------------------- ACK HELLO
-//           Greeter @ v2
-//           Another @ v3
-//           SomethingElse @ v1
-//           AnotherSomethingElse @ v4
-//           ...
-
-let resolved = try $Greeter.resolve(id, using: system) // create proxy
-```
-
-This approach would effectively force implementations into a "heavy handshake" before any communication can take place. And this would be forced to transfer _all_ distributed actor versions it knows about in the server (!). Aside from the tricky implementation: we'd have to offer an API to the system that effectively inspects runtime information and offers this information back to the system, for it to include it in the handshake (this is possible to implement).
-
-A heavy handshake is something many systems are actively working to avoid – it adds an extra roundtrip and therefore delays time-to-interactive of the network communication. For some systems, which aim to minimize the time-to-interactive initial delay of communication such additional handshake might be unacceptable.
-
-For some systems this might not be possible to implement. because connections are established *lazily* depending on identifiers. A typical identifier can include the host or process identifier of the target we want to communicate with:
-
-```swift
-let resolved = try $Greeter.resolve(id: "<host|pid>/Greeter", using: system) // create proxy
-try await resolved.test() // connection established HERE, lazily (!)
-```
-
-Connections are frequently established lazily, on first message exchange, and such systems do not even know the number of connections they will maintain until the IDs are resolved, in other words: not during ActorSystem creation time. This is on purpose, to keep system setup "light" and only activate resource usage once they are required.
-
-This means that the following check this alternative would rely on, cannot be reliably implemented unless we force it to be asynchronous:
-
-```swift
-// ❌ cannot reliably work, we may not have enough information to answer this question *synchronously*
-if #available(greeter, version: 2) { 
-  try await greeter.greet(name: "Caplin") // connection establishment COULD happen here
-}
-```
-
-#### Option 2) Asynchronous per-instance #available
-
-We could make this model work if we made the `#available` asynchronous, and it would work as follows:
-
-```swift
-// works, but forces pre-flight message
-if try await #available(greeter, version: 2) { // forces connection, and pre-flight message on "first time" per actor type
-  try await greeter.greet(name: "Caplin")
-}
-```
-
-For completeness, the `#available` effectively would be a macro that takes the shape of something like:
-
-```swift
-protocol PerInstanceAvailabilityChecking { 
-  associatedtype Base: DistributedActor
-  // FIXME: 🫣 Our friend the problematic "protocol requirement with associatedtype"
-  func checkAvailability<Instance: Base>(instance: Base, version: Int) async throws -> Bool
-}
-
-extension MyActorSystem { 
-  func checkAvailability<Instance: Base>(instance: Instance, version: Int) async throws -> Bool {
-    if let connection = self.connections(instance) {
-      if let remoteVersion = self.versionsCache[(connection, Base.self)] {
-        return version <= remoteVersion
-      } else {
-        // need to make a remote roundtrip to get the information
-        let v = try await connection.getVersion(Base.self) // ⚠️ distributed call
-        self.versionsCache[(connection, Base.self)] = v
-        return version <= v
-      }
-    } else {
-      let connection = try await self.connect(instance.id) // force connection establishment
-      // need to make a remote roundtrip to get the information (could be in handshake)
-      let v = try await connection.getVersion(Base.self) // ⚠️ distributed call
-      self.versionsCache[(connection, Base.self)] = v
-      return version <= v
-    }
-  }
-}
-```
-
-So it is implementable, however again, we'd be forcing first-message per connection/type to make an roundtrip to just check if we're able to communicate at all – in order to complete the `#available()` check.
-
-#### Semantics Discussion
-
-We should discuss if this provides enough value, and how it relates to versioning and protocol evolution to decide if it's worth implementing or not.
-
-This feature would **not** provide any support in evolving APIs. It only extends availability guards to remote calls, and effectively can prevent calls to not-implemented on remote side methods. In distributed systems, RPC or just plain HTTP in general, making a call and getting a "404 Not Found" equivalent response is not uncommon, nor is it catastrophic. Unlike guarding @availability within the same address space, attempting to call a non existent method is not a dramatic problem that _must_ be avoided at any cost. 
-
-Implementation approaches to enable this compiler assisted "is this method available?" semantics would necessarily force before-remote-call message exchanges, which forces additional roundtrip messages (which may, depending on transport and network conditions account for hundreds of milliseconds of delays). Such additional delays are often not acceptable for many systems, where most effort is spent on minimizing the number of round trips (RTT, Round Trip Time) in order to minimize time-to-interactive delays. 
-
-We conclude that *forcing* systems into additional round trips is not a viable direction.
-
-#### Necessary features for this approach are enabling Server Reflection, but not Evolution
-
-This feature however does seem more similar to a different useful but optional capability of RPC systems which is "server reflection" (e.g. [gRPC Reflection](https://grpc.io/docs/guides/reflection/)), which gives a client the ability to inspect the capabilities of a server. The Option 1) approach effectively requires a server to be able to list all distributed actors and their versions; this is a building block for server reflection.
-
-Reflection is useful in debugging services, but cannot be used in public facing APIs, quoting gRPC:
-
-> Reflection is *not* automatically enabled on a gRPC server. The server author must call a few additional functions to add a reflection service. 
->
-> If your gRPC API is accessible to public users, you may *not* want to expose the reflection service, as you may consider this a security issue. 
-
-#### Compatibility Analysis Table
-
-| Client    | API                                                          | Server                                                       | Compatibility |
-| --------- | ------------------------------------------------------------ | ------------------------------------------------------------ | ------------- |
-| Client@v1 | v1: <br />greeter(name: String)                              | API@v1: greeter(name: String)                                | ✅ Baseline    |
-|           | v2: <br />greeter(name: String)<br />greeter(name: String, surname: String) | greeter(name: String)<br />@available(2) greeter(name: String) |               |
-|           |                                                              |                                                              |               |
-
+- Does the Language Steering Group agree with extending SE-0476 `@abi` to support multiple attributes per declaration and synthesized compatibility entry points?
+- Should kind-erased parameter mangling (`XY`) be split into a separate proposal so the zero-runtime-change `@abi` proposal can proceed independently?
+- For `distributed` protocol requirements, should Swift keep the `Optional`-with-`nil` restriction (aligned across both `$Protocol` and concrete paths), or should Swift allow default argument values directly on protocol requirements?
+- Should the compiler accept a conforming type that implements an older `@abi` signature of a protocol requirement (with a warning) and synthesize the new witness to preserve source compatibility for conformers?
+- Should existing SE-0476 `@abi` attributes on `distributed func` switch their remote call identifier immediately, or require an upcoming feature flag or dual registration during transition?
+- Should this proposal specify an `api-digester` check that flags dropped distributed signatures and `@abi` attributes, or leave that as tooling follow-up?
 
 ## Revisions
 
 - 1.0
-  - Initial revision
+  - This revision introduced `@Evolving` and kind-erased mangling.
 - 1.1
-  - This revision replaces `@Evolving` with two relaxations of `@abi`. An `@abi` may have fewer parameters, which adds a compatibility entry point, and a declaration may have more than one `@abi`.
-  - It describes protocols, renaming, forward compatibility, code size and regular functions under the new design, and it lists the open questions.
-  - It moves the parameter type mangling change into its own section.
+  - This revision replaced `@Evolving` with relaxations of `@abi` for fewer-parameter compatibility entry points and multiple `@abi` attributes per declaration.
+  - This revision added sections covering protocols, renaming, forward compatibility, code size, and regular functions.
+- 1.2
+  - This revision split `Proposed solution` and `Detailed design` to follow the Swift Evolution template and unified the running example and prose style across all sections.
+  - This revision specified call-argument parameter matching, forwarding default-argument generators for resilient libraries, concrete and `$Protocol` default agreement, ownership and availability rules, and a two-phase rollout for kind-erased mangling.
+  - This revision documented the wire-visible change for existing SE-0476 `@abi` attributes on `distributed` declarations, corrected the `Codable` wire-compatibility claim for kind-erased mangling, and trimmed `Alternatives considered`.
